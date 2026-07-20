@@ -38,7 +38,9 @@ main(int argc, char *argv[])
         CoyBlockProfiler *block = &coy_global_profiler.blocks[i];
         if(block->hit_count)
         {
-            printf("%-47s Hits: %3"PRIu64" Exclusive: %6.2lf%%", block->label, block->hit_count, block->exclusive_pct);
+            printf("%-72s Hits: %3"PRIu64" Exclusive: %16"PRIu64" tics %16.1lf per hit %6.2lf%%",
+                    block->label, block->hit_count, block->tsc_elapsed_exclusive,
+                    (f64)block->tsc_elapsed_exclusive / (f64)block->hit_count, block->exclusive_pct);
             
             if(block->inclusive_pct != block->exclusive_pct)
             {
