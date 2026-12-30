@@ -199,13 +199,14 @@ typedef i64 ElkTimeDiff;
 
 typedef struct 
 {
-    i16 year;        /* 1-32,767 */
-    i8 month;        /* 1-12     */
-    i8 day;          /* 1-31     */
-    i8 hour;         /* 0-23     */
-    i8 minute;       /* 0-59     */
-    i8 second;       /* 0-59     */
-    i16 day_of_year; /* 1-366    */
+    i16 year;        /* 1-32,767        */
+    i8 month;        /* 1-12            */
+    i8 day;          /* 1-31            */
+    i8 hour;         /* 0-23            */
+    i8 minute;       /* 0-59            */
+    i8 second;       /* 0-59            */
+    i8 day_of_week;  /* 0-7, 0 = Sunday */
+    i16 day_of_year; /* 1-366           */
 } ElkStructTime;
 
 typedef enum
@@ -222,7 +223,7 @@ static ElkTime const elk_unix_epoch_timestamp = INT64_C(62135596800);
 static inline i64 elk_time_to_unix_epoch(ElkTime time);
 static inline ElkTime elk_time_from_unix_timestamp(i64 unixtime);
 static inline b32 elk_is_leap_year(int year);
-static inline ElkTime elk_make_time(ElkStructTime tm); /* Ignores the day_of_year member. */
+static inline ElkTime elk_make_time(ElkStructTime tm); /* Ignores the day_of_year and day_of_week members. */
 static inline ElkTime elk_time_truncate_to_hour(ElkTime time);
 static inline ElkTime elk_time_truncate_to_specific_hour(ElkTime time, int hour);
 static inline ElkTime elk_time_add(ElkTime time, ElkTimeDiff change_in_time);
@@ -412,6 +413,43 @@ static inline ElkStr elk_csv_unquote_str(ElkStr str, ElkStr const buffer);
 static inline ElkStr elk_csv_simple_unquote_str(ElkStr str);
 
 /*---------------------------------------------------------------------------------------------------------------------------
+ *                                                       PSV Parsing
+ *---------------------------------------------------------------------------------------------------------------------------
+ * PSV - Pipe Separated Values. Simpler than CSV because they don't have any complicated quoting rules. At least that is a
+ * common convection. There is a proposed standard at the time of this writing that only allows escaping for \|, \\, \n, and
+ * \r. I've not implemented any checking for that, I only allow a simple subset where the | character is ONLY allowed as a
+ * delimiter, and \n separates rows. I also do NOT allow comment rows at all in PSV documents.
+ */
+typedef ElkCsvToken ElkPsvToken; /* Just reuse the CSV format token, there's no information difference. */
+
+typedef struct
+{
+    ElkStr remaining;       /* The portion of the string remaining to be parsed. Useful for diagnosing parse errors. */
+    size row;               /* Only counts parseable rows, comment lines don't count.                                */
+    size col;               /* CSV column, that is, how many commas have we passed on this line.                     */
+    b32 error;              /* Have we encountered an error while parsing?                                           */
+#if ELK_AVX_512
+    i32 byte_pos;
+
+    __m512i buf;
+    u64 buf_pipe_bits;
+    u64 buf_newline_bits;
+    u64 buf_any_delimiter_bits;
+#elif __AVX2__
+    i32 byte_pos;
+
+    __m256i buf;
+    u32 buf_pipe_bits;
+    u32 buf_newline_bits;
+    u32 buf_any_delimiter_bits;
+#endif
+} ElkPsvParser;
+
+static inline ElkPsvParser elk_psv_create_parser(ElkStr input);
+static inline ElkPsvToken elk_psv_next_token(ElkPsvParser *parser);
+static inline b32 elk_psv_finished(ElkPsvParser *parser);
+
+/*---------------------------------------------------------------------------------------------------------------------------
  *
  *                                         
  *                                                    Random Numbers
@@ -488,6 +526,18 @@ typedef struct
 } ElkKahanAccumulator;
 
 static inline ElkKahanAccumulator elk_kahan_accumulator_add(ElkKahanAccumulator acc, f64 value);
+
+#if ELK_AVX_512
+
+typedef struct
+{
+    __m512d sum;
+    __m512d err;
+} ElkAVX512KahanAccumulator;
+
+static inline ElkAVX512KahanAccumulator elk_avx512_kahan_accumulator_add(ElkAVX512KahanAccumulator acc, __m512d value);
+
+#endif
 
 /*---------------------------------------------------------------------------------------------------------------------------
  *
@@ -668,6 +718,10 @@ elk_make_struct_time(ElkTime time)
 {
     Assert(time >= 0);
 
+    /* Calculate the day of the week */
+    i8 day_of_week = ((time / 86400) + 1) % 7;
+    Assert(day_of_week >= 0 && day_of_week < 7);
+
     /* Get the seconds part and then trim it off and convert to minutes */
     int const second = (int const)(time % SECONDS_PER_MINUTE);
     time = (time - second) / SECONDS_PER_MINUTE;
@@ -711,7 +765,7 @@ elk_make_struct_time(ElkTime time)
     Assert(time >= 0 && month > 0 && month <= 12);
     time -= sum_days_to_month[leap_year_idx][month]; /* Now in days since start of month */
 
-    /* Calculate the day */
+    /* Calculate the day of the year */
     int const day = (int const)(time + 1);
     Assert(day > 0 && day <= 31);
 
@@ -723,6 +777,7 @@ elk_make_struct_time(ElkTime time)
         .hour = hour, 
         .minute = minute, 
         .second = second,
+        .day_of_week = day_of_week,
         .day_of_year = day_of_year,
     };
 }
@@ -2632,6 +2687,391 @@ elk_csv_simple_unquote_str(ElkStr str)
     if(str.len < 2 || str.start[0] != '"') { return str; }
 
     return (ElkStr){ .start = str.start + 1, .len = str.len - 2};
+}
+
+#if (__AVX2__ || ELK_AVX_512)
+static inline void elk_psv_helper_load_new_buffer_aligned(ElkPsvParser *p, i8 skip_bytes);
+#endif
+
+static inline ElkPsvParser 
+elk_psv_create_parser(ElkStr input)
+{
+    ElkPsvParser parser = { .remaining=input, .row=0, .col=0, .error=false };
+
+#if ELK_AVX_512
+    i8 skip_bytes = (i8)((uptr)parser.remaining.start - ((uptr)parser.remaining.start & ~0x3F));
+    parser.remaining.start = (char *)((uptr)parser.remaining.start & ~0x3F); /* Force 64 byte alignment */
+    elk_psv_helper_load_new_buffer_aligned(&parser, skip_bytes);
+#elif __AVX2__
+    i8 skip_bytes = (i8)((uptr)parser.remaining.start - ((uptr)parser.remaining.start & ~0x1F));
+    parser.remaining.start = (char *)((uptr)parser.remaining.start & ~0x1F); /* Force 32 byte alignment */
+    elk_psv_helper_load_new_buffer_aligned(&parser, skip_bytes);
+#endif
+
+    return parser;
+}
+
+#if ELK_AVX_512
+
+static inline void
+elk_psv_helper_load_new_buffer_aligned(ElkPsvParser *p, i8 skip_bytes)
+{
+    Assert((uptr)p->remaining.start % 64 == 0); /* Always aligned on a 64 byte boundary. */
+
+    /* Constants for matching delimiters & quotes. */
+    __m512i pipes = _mm512_set1_epi8('|');
+    __m512i newlines = _mm512_set1_epi8('\n');
+
+    /* Load data into the buffer. */
+    if(p->remaining.len < 64)
+    {
+        __m512i raw_data = _mm512_load_si512((__m512i *)(p->remaining.start));
+
+        u64 len = p->remaining.len;
+        u64 mask_bits = (1ULL << len) ^ ((1ULL << len) - 1ULL);
+        __m512i mask = _mm512_maskz_mov_epi8(_cvtu64_mask64(mask_bits), _mm512_set1_epi8((char)0xFF));
+        p->buf = _mm512_and_si512(raw_data, mask);
+    }
+    else
+    {
+        p->buf = _mm512_load_si512((__m512i *)(p->remaining.start));
+    }
+
+    /* Zero out leading bytes if necessary so they don't accidently match a delimiter. */
+    if(skip_bytes)
+    {
+        Assert(skip_bytes > 0 && skip_bytes < 64);
+        u64 len = skip_bytes - 1;
+        u64 mask_bits = (1ULL << len) ^ ((1ULL << len) - 1ULL);
+        __m512i mask = _mm512_maskz_mov_epi8(_cvtu64_mask64(mask_bits), _mm512_set1_epi8((char)0xFF));
+        p->buf = _mm512_andnot_si512(mask, p->buf);
+    }
+
+    __mmask64 pipe_mask = _mm512_cmpeq_epi8_mask(p->buf, pipes);
+    __mmask64 newline_mask = _mm512_cmpeq_epi8_mask(p->buf, newlines);
+
+    p->buf_pipe_bits = _cvtmask64_u64(pipe_mask);
+    p->buf_newline_bits = _cvtmask64_u64(newline_mask);
+
+    __mmask64 pipe_or_newline_mask = _kor_mask64(pipe_mask, newline_mask);
+    p->buf_any_delimiter_bits = _cvtmask64_u64(pipe_or_newline_mask);
+
+    p->remaining.start += skip_bytes;
+    p->byte_pos = skip_bytes;
+}
+
+static inline ElkPsvToken
+elk_psv_next_token(ElkPsvParser *parser)
+{
+    size row = parser->row;
+    size col = parser->col;
+
+    StopIf(elk_psv_finished(parser), goto ERR_RETURN);
+
+    /* Keep track of where this specific token actually starts in memory */
+    char *token_start = parser->remaining.start;
+    size next_value_len = 0;
+    b32 stop = false;
+
+    while(!stop)
+    {
+        u64 any_delim = parser->buf_any_delimiter_bits;
+
+        /* If no delimiters are left in the CURRENTLY loaded 64-byte buffer */
+        if (any_delim == 0) 
+        {
+            /* Consume the rest of this buffer */
+            i32 run_len = 64 - parser->byte_pos;
+            next_value_len += run_len;
+            
+            /* Advance the parsing pointer strictly to the next 64-byte aligned boundary */
+            parser->remaining.start += run_len;
+            parser->remaining.len -= run_len;
+
+            if (parser->remaining.len > 0)
+            {
+                /* This will maintain perfect 64-byte alignment because we stepped by the exact remainder */
+                elk_psv_helper_load_new_buffer_aligned(parser, 0);
+                continue; 
+            }
+            else
+            {
+                stop = true;
+                break;
+            }
+        }
+
+        /* We have a delimiter! Cleanly isolate the lowest bit using Trailing Zero Count */
+        i32 bit_pos = _tzcnt_u64(any_delim); 
+        i32 run_len = bit_pos - parser->byte_pos;
+
+        u64 first_non_zero_bit_lsb = 1ULL << bit_pos;
+
+        b32 pipe = (parser->buf_pipe_bits >> bit_pos) & 1ULL;
+        b32 newline = (parser->buf_newline_bits >> bit_pos) & 1ULL;
+
+        /* Clear the bit */
+        parser->buf_pipe_bits &= ~first_non_zero_bit_lsb;
+        parser->buf_newline_bits &= ~first_non_zero_bit_lsb;
+        parser->buf_any_delimiter_bits &= ~first_non_zero_bit_lsb;
+
+        /* Update tracking states */
+        parser->row += newline;
+        parser->col += -col * newline + pipe;
+        
+        next_value_len += run_len;
+        
+        /* Advance structural state past the delimiter */
+        parser->remaining.start += run_len + 1;
+        parser->remaining.len -= run_len + 1;
+        parser->byte_pos = bit_pos + 1;
+
+        stop = true; /* Found our delimiter, time to return the token! */
+
+        /* If we consumed right up to the end of the buffer, reload next iteration */
+        if (parser->byte_pos >= 64)
+        {
+            if (parser->remaining.len > 0)
+            {
+                elk_psv_helper_load_new_buffer_aligned(parser, 0);
+            }
+        }
+    }
+
+    return (ElkPsvToken){ .row=row, .col=col, .value=(ElkStr){.start=token_start, .len=next_value_len}};
+
+ERR_RETURN:
+    parser->error = true;
+    return (ElkPsvToken){ .row=row, .col=col, .value=(ElkStr){.start=parser->remaining.start, .len=0}};
+}
+
+#elif __AVX2__
+
+static const _Alignas(32) u8 CLEAR_MASKS[32][32] =
+    {
+        {255, 0},
+        {255, 255, 0},
+        {255, 255, 255, 0},
+        {255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0},
+        {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+    };
+
+static inline void
+elk_psv_helper_load_new_buffer_aligned(ElkPsvParser *p, i8 skip_bytes)
+{
+    Assert((uptr)p->remaining.start % 32 == 0); /* Always aligned on a 32 byte boundary. */
+
+    /* Constants for matching delimiters & quotes. */
+    __m256i pipes = _mm256_set1_epi8('|');
+    __m256i newlines = _mm256_set1_epi8('\n');
+
+    /* Load data into the buffer. */
+    if(p->remaining.len < 32)
+    {
+        __m256i raw_data = _mm256_load_si256((__m256i *)(p->remaining.start));
+        __m256i mask = _mm256_load_si256((__m256i const *)CLEAR_MASKS[p->remaining.len]);
+        p->buf = _mm256_and_si256(raw_data, mask);
+    }
+    else
+    {
+        p->buf = _mm256_load_si256((__m256i *)(p->remaining.start));
+    }
+
+    /* Zero out leading bytes if necessary so they don't accidently match a delimiter. */
+    if(skip_bytes)
+    {
+        Assert(skip_bytes > 0 && skip_bytes < 32);
+        __m256i mask = _mm256_load_si256((__m256i const *)CLEAR_MASKS[skip_bytes - 1]);
+        p->buf = _mm256_andnot_si256(mask, p->buf);
+    }
+
+    __m256i pipe_mask = _mm256_cmpeq_epi8(p->buf, pipes);
+    __m256i newline_mask = _mm256_cmpeq_epi8(p->buf, newlines);
+
+    p->buf_pipe_bits = _mm256_movemask_epi8(pipe_mask);
+    p->buf_newline_bits = _mm256_movemask_epi8(newline_mask);
+
+    __m256i pipe_or_newline_mask = _mm256_or_si256(pipe_mask, newline_mask);
+    p->buf_any_delimiter_bits = _mm256_movemask_epi8(pipe_or_newline_mask);
+    p->remaining.start += skip_bytes;
+    p->byte_pos = skip_bytes;
+}
+
+static inline ElkPsvToken
+elk_psv_next_token(ElkPsvParser *parser)
+{
+    size row = parser->row;
+    size col = parser->col;
+
+    StopIf(elk_psv_finished(parser), goto ERR_RETURN);
+
+    /* Keep track of where this specific token actually starts in memory */
+    char *token_start = parser->remaining.start;
+    size next_value_len = 0;
+    b32 stop = false;
+
+    while(!stop)
+    {
+        u32 any_delim = parser->buf_any_delimiter_bits;
+
+        /* If no delimiters are left in the CURRENTly loaded 32-byte buffer */
+        if (any_delim == 0) 
+        {
+            /* Consume the rest of this buffer */
+            i32 run_len = 32 - parser->byte_pos;
+            next_value_len += run_len;
+            
+            /* Advance the parsing pointer strictly to the next 32-byte aligned boundary */
+            parser->remaining.start += run_len;
+            parser->remaining.len -= run_len;
+
+            if (parser->remaining.len > 0)
+            {
+                /* This will maintain perfect 32-byte alignment because we stepped by the exact remainder */
+                elk_psv_helper_load_new_buffer_aligned(parser, 0);
+                continue; 
+            }
+            else
+            {
+                stop = true;
+                break;
+            }
+        }
+
+        /* We have a delimiter! Cleanly isolate the lowest bit using Trailing Zero Count */
+        i32 bit_pos = _tzcnt_u32(any_delim); 
+        i32 run_len = bit_pos - parser->byte_pos;
+
+        u32 first_non_zero_bit_lsb = 1u << bit_pos;
+
+        b32 pipe = (parser->buf_pipe_bits >> bit_pos) & 1;
+        b32 newline = (parser->buf_newline_bits >> bit_pos) & 1;
+
+        /* Clear the bit */
+        parser->buf_pipe_bits &= ~first_non_zero_bit_lsb;
+        parser->buf_newline_bits &= ~first_non_zero_bit_lsb;
+        parser->buf_any_delimiter_bits &= ~first_non_zero_bit_lsb;
+
+        /* Update tracking states */
+        parser->row += newline;
+        parser->col += -col * newline + pipe;
+        
+        next_value_len += run_len;
+        
+        /* Advance structural state past the delimiter */
+        parser->remaining.start += run_len + 1;
+        parser->remaining.len -= run_len + 1;
+        parser->byte_pos = bit_pos + 1;
+
+        stop = true; /* Found our delimiter, time to return the token! */
+
+        /* If we consumed right up to the end of the buffer, reload next iteration */
+        if (parser->byte_pos >= 32)
+        {
+            if (parser->remaining.len > 0)
+            {
+                elk_psv_helper_load_new_buffer_aligned(parser, 0);
+            }
+        }
+    }
+
+    return (ElkPsvToken){ .row=row, .col=col, .value=(ElkStr){.start=token_start, .len=next_value_len}};
+
+ERR_RETURN:
+    parser->error = true;
+    return (ElkPsvToken){ .row=row, .col=col, .value=(ElkStr){.start=parser->remaining.start, .len=0}};
+}
+
+#else
+
+static inline ElkPsvToken 
+elk_psv_next_token(ElkPsvParser *parser)
+{
+    StopIf(elk_psv_finished(parser), goto ERR_RETURN);
+
+    /* Current position in parser and how much we've processed */
+    char *next_char = parser->remaining.start;
+    int num_chars_proc = 0;
+    size row = parser->row;
+    size col = parser->col;
+
+    /* The data for the next value to return */
+    char *next_value_start = next_char;
+    size next_value_len = 0;
+
+    b32 stop = false;
+
+    /* Finish up. */
+    while(!stop && parser->remaining.len > num_chars_proc)
+    {
+        switch(*next_char)
+        {
+            case '\n':
+            {
+                parser->row += 1;
+                parser->col = 0;
+                --next_value_len;
+                stop = true;
+            } break;
+
+            case '|':
+            {
+                parser->col += 1;
+                --next_value_len;
+                stop = true;
+            } break;
+
+            default: break;
+        }
+
+        ++next_value_len;
+        ++next_char;
+        ++num_chars_proc;
+    }
+
+    parser->remaining.start = next_char;
+    parser->remaining.len -= num_chars_proc;
+
+    return (ElkPsvToken){ .row=row, .col=col, .value=(ElkStr){ .start=next_value_start, .len=next_value_len }};
+
+ERR_RETURN:
+    parser->error = true;
+    return (ElkPsvToken){ .row=parser->row, .col=parser->col, .value=(ElkStr){.start=parser->remaining.start, .len=0}};
+}
+
+#endif
+
+static inline b32 
+elk_psv_finished(ElkPsvParser *parser)
+{
+    return parser->error || parser->remaining.len <= 0;
 }
 
 static u64 const elk_random_keys[] = {
@@ -7890,6 +8330,23 @@ elk_kahan_accumulator_add(ElkKahanAccumulator acc, f64 value)
 
     return acc;
 }
+
+
+#if ELK_AVX_512
+
+static inline ElkAVX512KahanAccumulator 
+elk_avx512_kahan_accumulator_add(ElkAVX512KahanAccumulator acc, __m512d value)
+{
+    __m512d y = _mm512_sub_pd(value,acc.err);
+    volatile __m512d t = _mm512_add_pd(acc.sum, value);
+    volatile __m512d z = _mm512_sub_pd(t, acc.sum);
+    acc.err = _mm512_sub_pd(z, y);
+    acc.sum = t;
+
+    return acc;
+}
+
+#endif
 
 #pragma warning(pop)
 #endif
