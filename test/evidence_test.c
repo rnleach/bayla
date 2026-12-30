@@ -2742,6 +2742,30 @@ test_log_model(MagAllocator alloc_, MagAllocator scratch1, MagAllocator scratch2
     bayla_samples_save_csv(&samples, ci_thresh, "log_model.csv");
 }
 
+#if ELK_AVX_512
+
+static inline void
+test_log_model_avx512(MagAllocator alloc_, MagAllocator scratch1, MagAllocator scratch2, CoyThreadPool *pool)
+{
+    CoyProfileAnchor ap = {0};
+    char *model_name = "Log";
+
+    MagAllocator *alloc = &alloc_;
+
+    ap = COY_START_PROFILE_BLOCK("  Log Model - sample AVX512");
+    BayLaSamples samples = bayla_importance_sample_gauss_approx_avx512(&log_model, 10000, 13, alloc, scratch1);
+    BayLaErrorValue z = bayla_samples_estimate_evidence(&samples);
+    BayLaLogValue ci_thresh = bayla_samples_calculate_ci_p_thresh(&samples, 0.68, scratch1);
+    COY_END_PROFILE(ap);
+    printf("%22s %4td %9td %6.0lf %15.2lf %11g ± %11g [%4.2lf%%]\n",
+            model_name, samples.ndim, samples.n_samples, samples.neff, samples.neff / samples.n_samples,
+            z.val, 3.0 * z.std, 3.0 * z.std / z.val * 100);
+
+    bayla_samples_save_csv(&samples, ci_thresh, "log_model_avx512.csv");
+}
+
+#endif
+
 static inline void
 test_constant_model(MagAllocator alloc_, MagAllocator scratch1, MagAllocator scratch2, CoyThreadPool *pool)
 {
@@ -3201,6 +3225,12 @@ all_evidence_tests(void)
     ap = COY_START_PROFILE_BLOCK("Evidence Tests Log Model");
     test_log_model(alloc, scratch1, scratch2, pool);
     COY_END_PROFILE(ap);
+
+#if ELK_AVX_512
+    ap = COY_START_PROFILE_BLOCK("Evidence Tests Log Model (AVX512)");
+    test_log_model_avx512(alloc, scratch1, scratch2, pool);
+    COY_END_PROFILE(ap);
+#endif
 
     ap = COY_START_PROFILE_BLOCK("Evidence Tests Const Model");
     test_constant_model(alloc, scratch1, scratch2, pool);

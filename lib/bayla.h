@@ -5,6 +5,7 @@
 #include <float.h>
 
 #include "elk.h"
+#include "eagle.h"
 #include "magpie.h"
 #include "packrat.h"
 
@@ -82,6 +83,13 @@ typedef void (*BayLaMaxAPosteriori)(void *user_data, size num_parms, f64 *parms_
  */
 typedef BayLaSquareMatrix(*BayLaHessianMatrix)(void *ud, size nparms, f64 const *max_a_posteriori_parms, MagAllocator *alloc);
 
+#if ELK_AVX_512
+
+typedef __m512d (*BayLaLogPriorAVX512)(size num_parms, __m512d const *parms, void *user_data);
+typedef __m512d (*BayLaLogLikelihoodAVX512)(size num_parms, __m512d const *parms, void *user_data);
+
+#endif
+
 /*---------------------------------------------------------------------------------------------------------------------------
  *
  *                                                          API
@@ -115,6 +123,16 @@ API f64 bayla_log1mexp(f64 x);                                                 /
 API f64 bayla_log1pexp(f64 x);                                                 /* log(1 + exp(+x))                        */
 API f64 bayla_logsumexp(f64 x, f64 y);                                         /* add two numbers in the log domain.      */
 API f64 bayla_logsumexp_list(size nvals, size offset, size stride, f64 *vals); /* Sum a list of values in the log domain. */
+
+#if ELK_AVX_512
+
+API __m512d bayla_log_value_squared_difference_avx512( __m512d left, BayLaLogValue right);/* Assume left in log-domain     */
+API __m512d bayla_log_value_power_avx512(__m512d base, f64 exponent);                     /* Assume base in log-domain     */
+
+API BayLaLogValue bayla_log_values_sum_avx512(size nvals, BayLaLogValue *vals);
+API f64 bayla_logsumexp_list_avx512(size nvals, f64 *vals);
+
+#endif
 
 BayLaLogValue const bayla_log_zero = { .val = -INFINITY };
 BayLaLogValue const bayla_log_one = { .val = 0.0 };
@@ -243,6 +261,10 @@ API BayLaSamples bayla_importance_sample_gauss_approx_par(BayLaModel const *mode
 API BayLaSamples bayla_importance_sample_uniform(BayLaModel const *model, size n_samples, u64 seedd, f64 *mins, f64 *maxs, MagAllocator *alloc, MagAllocator scratch);
 API BayLaSamples bayla_importance_sample_studt_approx(BayLaModel const *model, f64 nu, size n_samples, u64 seed, MagAllocator *alloc, MagAllocator scratch);
 
+#if ELK_AVX_512
+API BayLaSamples bayla_importance_sample_gauss_approx_avx512(BayLaModel const *model, size n_samples, u64 seed, MagAllocator *alloc, MagAllocator scratch_);
+#endif
+
 API void bayla_samples_save_csv(BayLaSamples *samples, BayLaLogValue ci_p_thresh, char const *fname);
 API BayLaLogValue bayla_samples_calculate_ci_p_thresh(BayLaSamples *samples, f64 ci_pct, MagAllocator scratch);
 
@@ -263,8 +285,14 @@ API BayLaSamples bayla_importance_sample_studt_approx_optimize(BayLaModel const 
  *-------------------------------------------------------------------------------------------------------------------------*/
 
 /* Make sure these are always binary compatible. */
-_Static_assert(sizeof(BayLaLogValue) == sizeof(f64));
-_Static_assert(_Alignof(BayLaLogValue) == _Alignof(f64));
+_Static_assert(sizeof(BayLaLogValue) == sizeof(f64), "Basic Check");
+_Static_assert(_Alignof(BayLaLogValue) == _Alignof(f64), "Basic Check");
+
+typedef union
+{
+    BayLaLogValue lv;
+    f64 lv_as_f64;
+} BayLaLogValuePun;
 
 static inline void swap(f64 *a, f64 *b) { f64 tmp = *a; *a = *b; *b = tmp; }
 static inline f64 sign(f64 const a, f64 const b) { return b >= 0.0 ? (a >= 0.0 ? a : -a) : (a >= 0.0 ? -a : a); }
@@ -703,6 +731,82 @@ bayla_log_values_sum(size nvals, size offset, size stride, BayLaLogValue *vals)
     return (BayLaLogValue){ .val = log_sum };
 }
 
+#if ELK_AVX_512
+
+API f64 
+bayla_logsumexp_list_avx512(size nvals, f64 *vals)
+{
+    /* Use a two pass algorithm, first find the max, then scale and apply addition at higher precision. */
+    __m512d max_avx = _mm512_set1_pd(-INFINITY);
+    size i = 0;
+    for(i = 0; i < nvals - 8; i += 8)
+    {
+        __m512d val = _mm512_loadu_pd(&vals[i]);
+        max_avx = _mm512_max_pd(max_avx, val);
+    }
+
+    f64 max = _mm512_reduce_max_pd(max_avx);
+
+    /* suffix */
+    for(; i < nvals; ++i)
+    {
+        if(vals[i] > max) { max = vals[i]; }
+    }
+    if(max <= -INFINITY) { return -INFINITY; }
+    Assert(max > -INFINITY);
+
+    __m512d max_vec = _mm512_set1_pd(max);
+
+    ElkAVX512KahanAccumulator result = {0};
+    for(i = 0; i < nvals - 8; i += 8)
+    {
+        __m512d val = _mm512_loadu_pd(&vals[i]);
+        __m512d normalized = _mm512_sub_pd(val, max_vec);
+        __m512d exp_val = eagle_avx512_exp_pd(normalized);
+        result = elk_avx512_kahan_accumulator_add(result, exp_val);
+    }
+
+    /* suffix of summation */
+    f64 sum = _mm512_reduce_add_pd(result.sum);
+    for(; i < nvals; ++i)
+    {
+        sum += exp(vals[i] - max);
+    }
+
+    return max + log(sum);
+}
+
+API __m512d 
+bayla_log_value_squared_difference_avx512( __m512d left, BayLaLogValue right)
+{
+//    __m512d l = left;
+//    __m512d r = _mm512_set1_pd(right.val);
+
+    // TODO
+
+    // TODO
+    Assert(false);
+    return (__m512d){0};
+}
+
+API __m512d 
+bayla_log_value_power_avx512(__m512d base, f64 exponent)
+{
+    // TODO
+    Assert(false);
+    return (__m512d){0};
+}
+
+API BayLaLogValue 
+bayla_log_values_sum_avx512(size nvals, BayLaLogValue *vals)
+{
+    f64 *log_vals = (f64 *)vals;
+    f64 log_sum = bayla_logsumexp_list_avx512(nvals, log_vals);
+    return (BayLaLogValue){ .val = log_sum };
+}
+
+#endif
+
 API f64 
 bayla_log1mexp(f64 x)  /* log(1 - exp(-x)) */
 {
@@ -926,6 +1030,18 @@ bayla_mv_norm_dist_random_deviate(BayLaMVNormDist const *dist, ElkRandomState *s
 
     return prob;
 }
+
+#if ELK_AVX_512
+
+API __m512d 
+bayla_mv_norm_dist_random_deviate_avx512(BayLaMVNormDist const *dist, ElkAVX512RandomState *state, __m512d *deviate, __m512d *workspace)
+{
+    // TODO
+    Assert(false);
+    return _mm512_set1_pd(0.0);
+}
+
+#endif
 
 API BayLaLogValue 
 bayla_mv_norm_dist_prob(BayLaMVNormDist *dist, f64 const *deviate, f64 *workspace)
@@ -1158,9 +1274,22 @@ bayla_model_evaluate(BayLaModel const *model, f64 const *parameter_vals)
     return bayla_log_value_create(log_prob);
 }
 
+#if ELK_AVX_512
+
+API __m512d
+bayla_model_evaluate_avx512(BayLaModel const *model, __m512d const *parameter_vals)
+{
+    // TODO
+    Assert(false);
+    return _mm512_set1_pd(0.0);
+}
+
+#endif
+
 API void 
 bayla_internal_calculate_evidence_and_neff_and_normalize_samples(BayLaSamples *samples, BayLaLogValue *ws, MagAllocator *scratch)
 {
+    CoyProfileAnchor ap = COY_START_PROFILE_BLOCK("bayla_internal_calculate_evidence_and_neff_and_normalize_samples");
     i32 const ndim = samples->ndim;
     size const widx = ndim + 2;
     size const ncols = ndim + 3;            /* The last 3 are P, Q, and W */
@@ -1194,7 +1323,63 @@ bayla_internal_calculate_evidence_and_neff_and_normalize_samples(BayLaSamples *s
 
     w_acc = bayla_log_values_sum(n_samples, 0, 1, ws);
     samples->neff = bayla_log_value_map_out_of_log_domain(bayla_log_value_reciprocal(w_acc));
+    COY_END_PROFILE(ap);
 }
+
+#if ELK_AVX_512
+
+API void 
+bayla_internal_calculate_evidence_and_neff_and_normalize_samples_avx512(BayLaSamples *samples, BayLaLogValue *ws, MagAllocator *scratch)
+{
+    CoyProfileAnchor ap = COY_START_PROFILE_BLOCK("bayla_internal_calculate_evidence_and_neff_and_normalize_samples_avx512");
+    i32 const ndim = samples->ndim;
+    size const widx = ndim + 2;
+    size const ncols = ndim + 3;            /* The last 3 are P, Q, and W */
+    size n_samples = samples->n_samples;
+
+    /* First pass: Calculate evidence */
+    BayLaLogValue w_acc = bayla_log_values_sum_avx512(n_samples, ws);                   PanicIf(isnan(w_acc.val));
+    BayLaLogValue l_n_samples = bayla_log_value_map_into_log_domain((f64)n_samples);
+    samples->z_evidence = bayla_log_value_divide(w_acc, l_n_samples);
+
+    BayLaLogValue *deltas = eco_arena_nmalloc(scratch, n_samples, BayLaLogValue);
+
+    __m512i const widx_w = _mm512_set1_epi64(widx);
+    __m512i const ncols_w = _mm512_set1_epi64(ncols);
+    __m512i const offsets = _mm512_add_epi64(widx_w, _mm512_mullo_epi64(_mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0), ncols_w));
+    __m512d const w_acc_w = _mm512_set1_pd(w_acc.val);
+
+    /* Second pass: Normalize weights and square them for calculating effective sample size, estimate error of evidence */
+    for(size s = 0; s + 8 < n_samples; s += 8)
+    {
+        /* Normalize the weights in the output */
+        f64 *row0 = &samples->rows[s * ncols];
+
+        __m512d wgts =  _mm512_i64gather_pd(offsets, row0, 8);
+        wgts = _mm512_sub_pd(wgts, w_acc_w);
+        _mm512_i64scatter_pd(row0, offsets, wgts, 8);
+
+        __m512d ws_w = _mm512_loadu_pd(&ws[s]);
+        __m512d const deltas_w = bayla_log_value_squared_difference_avx512(ws_w, samples->z_evidence);
+        _mm512_storeu_pd(&deltas[s], deltas_w);
+
+        /* Normalize the weights and square them for calculating the effective sample size. */
+        ws_w = _mm512_sub_pd(ws_w, w_acc_w); /* Should be division, but all are in the log-domain. */
+        ws_w = bayla_log_value_power_avx512(ws_w, 2);
+        _mm512_storeu_pd(&ws[s], ws_w);
+    }
+
+    samples->z_evidence_std = bayla_log_values_sum_avx512(n_samples, deltas);
+    samples->z_evidence_std = bayla_log_value_divide(samples->z_evidence_std, bayla_log_value_map_into_log_domain(n_samples - 1));
+    samples->z_evidence_std = bayla_log_value_divide(samples->z_evidence_std, l_n_samples);
+    samples->z_evidence_std = bayla_log_value_power(samples->z_evidence_std, 0.5);
+
+    w_acc = bayla_log_values_sum_avx512(n_samples, ws);
+    samples->neff = bayla_log_value_map_out_of_log_domain(bayla_log_value_reciprocal(w_acc));
+    COY_END_PROFILE(ap);
+}
+
+#endif
 
 API BayLaSamples 
 bayla_importance_sample_gauss_approx(BayLaModel const *model, size n_samples, u64 seed, MagAllocator *alloc, MagAllocator scratch_)
@@ -1271,6 +1456,87 @@ bayla_importance_sample_gauss_approx(BayLaModel const *model, size n_samples, u6
 
     return samples;
 }
+
+#if ELK_AVX_512
+
+API BayLaSamples 
+bayla_importance_sample_gauss_approx_avx512(BayLaModel const *model, size n_samples, u64 seed, MagAllocator *alloc, MagAllocator scratch_)
+{
+    MagAllocator *scratch = &scratch_;
+
+    /* Fixed sizes and indexes. */
+    i32 const ndim = model->n_parameters;
+    size const pidx = ndim + 0;
+    size const qidx = ndim + 1;
+    size const widx = ndim + 2;
+    size const ncols = ndim + 3;            /* The last 3 are P, Q, and W */
+    f64 *rows = eco_arena_nmalloc(alloc, ncols * n_samples, f64);
+    Assert(rows);
+
+    BayLaSamples samples =
+        {
+            .n_samples = n_samples,
+            .ndim = ndim,
+            .neff = NAN,
+            .z_evidence = (BayLaLogValue){ .val = NAN},
+            .rows = rows,
+            .valid = true
+        };
+
+    ElkRandomState state_ = elk_random_state_create(seed);
+    ElkRandomState *state = &state_;
+
+    /* The proposal distribution. */
+    f64 *prop_mean = eco_arena_nmalloc(scratch, ndim, f64);
+    model->posterior_max(model->user_data, ndim, prop_mean);
+    BayLaSquareMatrix prop_hessian = model->hessian_matrix(model->user_data, ndim, prop_mean, scratch);
+
+    BayLaMVNormDist prop_dist = bayla_mv_norm_dist_create_from_hessian(ndim, prop_mean, prop_hessian, scratch);
+    if(!prop_dist.valid)
+    {
+        samples.valid = prop_dist.valid;
+        return samples;
+    }
+
+    f64 *workspace = eco_arena_nmalloc(scratch, ndim, f64);
+    Assert(prop_dist.valid && workspace);
+
+    BayLaLogValue *ws = eco_arena_nmalloc(scratch, n_samples, BayLaLogValue);
+
+    for(size s = 0; s < n_samples; ++s)
+    {
+        f64 *row = &rows[s * ncols];
+        BayLaLogValue ld_qi = bayla_mv_norm_dist_random_deviate(&prop_dist, state, row, workspace);
+        BayLaLogValue ld_pi = bayla_model_evaluate(model, row);
+        BayLaLogValue ld_wi = bayla_log_value_divide(ld_pi, ld_qi);
+
+        if(
+                   bayla_log_value_is_nan(ld_qi)
+                || bayla_log_value_is_nan(ld_pi)
+                || bayla_log_value_is_zero(ld_qi)
+                || bayla_log_value_is_zero(ld_pi)
+          )
+        {
+            --s; /* Redo this iteration. */
+            continue;
+        }
+
+        row[pidx] = ld_pi.val;
+        row[qidx] = ld_qi.val;
+        row[widx] = ld_wi.val;
+
+        ws[s] = ld_wi;
+        PanicIf(isnan(ws[s].val));
+    }
+
+    bayla_internal_calculate_evidence_and_neff_and_normalize_samples_avx512(&samples, ws, scratch);
+
+    if(isnan(samples.neff) || isinf(samples.neff)) { samples.valid = false; }
+
+    return samples;
+}
+
+#endif
 
 typedef struct
 {
